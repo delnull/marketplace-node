@@ -23,6 +23,10 @@ import { getDb } from './db.js';
 import { INCOME_STATUS } from './orderStatus.js';
 // 时间列的毫秒读数（唯一实现）：库里的 DATETIME(3) 读出来是 Date，而窗口/分桶都在毫秒域做
 import { timeMs } from './reputation.js';
+// 金额口径的唯一实现（买家退款 / 店主净得 / 标价币种换算）：看板与订单 DTO、激励计佣同源
+import { assetOf, priceCurrencyOfRow, refundPriceMicroOfRow, refundUsdtMicroOfRow } from './orderMoney.js';
+
+export { priceCurrencyOfRow, refundPriceMicroOfRow, refundUsdtMicroOfRow };
 
 const INCOME = INCOME_STATUS;
 
@@ -95,44 +99,6 @@ function netOfRow(row) {
   return base > 0n ? base : 0n;
 }
 
-const NATIVE_TOKEN = '0x0000000000000000000000000000000000000000';
-
-/** 行内支付资产（原生/ERC20） */
-function assetOf(row) {
-  const token = String(row.payment_token || NATIVE_TOKEN).toLowerCase();
-  const native = token === NATIVE_TOKEN;
-  return {
-    token,
-    native,
-    symbol: native ? 'BTY' : String(row.payment_symbol || 'TOKEN'),
-    decimals: Number(row.payment_decimals ?? 18),
-  };
-}
-
-/**
- * 已退买家金额 → **微 USDT**（唯一实现）。
- * 原生：refundWei × bty_usdt_rate（DECIMAL(20,10)）；ERC20：refundWei × token_usdt_micro_per_token / 10^decimals。
- * 一律下取整：统计不以"多算一分"来乐观。
- */
-export function refundUsdtMicroOfRow(row) {
-  const refunded = BigInt(row.refunded_amount_wei || '0');
-  if (refunded <= 0n) return 0n;
-  const a = assetOf(row);
-  if (a.native) {
-    const raw = String(row.bty_usdt_rate || '0');
-    const m = /^(\d+)(?:\.(\d+))?$/.exec(raw);
-    if (!m) return 0n;
-    const frac = (m[2] || '').padEnd(10, '0').slice(0, 10);
-    const rateScaled = BigInt(m[1]) * 10_000_000_000n + BigInt(frac);
-    // wei(18) × rateScaled(1e10) / (1e18 × 1e10) = micro USDT
-    return (refunded * rateScaled) / 10n ** 22n;
-  }
-  const rate = BigInt(row.token_usdt_micro_per_token || '0');
-  if (rate <= 0n) return 0n;
-  const scale = 10n ** BigInt(a.decimals);
-  return (refunded * rate) / scale;
-}
-
 /**
  * 商品排行的**可比金额**：把一行支付资产折算成微 BTY（含 ERC20）。
  *  - 原生：amount_wei / 1e12（BTY 定价与 USDT 定价都按实际到账 wei）；
@@ -171,29 +137,6 @@ export function refundBtyComparableMicroOfRow(row) {
 
 function grossUsdtMicroOfRow(row) {
   return BigInt(row.price_micro || '0');
-}
-
-/** 本行的标价币种；数据库 ENUM 非空，缺失/非法说明行形状坏了，直接抛错而不是猜 USDT */
-export function priceCurrencyOfRow(row) {
-  const c = row?.price_currency;
-  if (c !== 'USDT' && c !== 'BTY') throw new Error(`订单缺少合法的 price_currency：${JSON.stringify(c)}`);
-  return c;
-}
-
-/** 1 微 BTY = 1e12 wei（BTY 定价单的应付/退款都按这个刻度） */
-const BTY_WEI_PER_MICRO = 10n ** 12n;
-
-/**
- * 已退买家金额 → **标价币种微单位**：
- *   · USDT 定价：原生按 bty_usdt_rate、ERC20 按 token 报价折成微 USDT（同 refundUsdtMicroOfRow）；
- *   · BTY 定价：`refundWei / 1e12` 就是微 BTY（精确、无汇率），因为 1 微 BTY = 1e12 wei。
- *     **向下取整**：统计不以"多算退款"来乐观；不足 1 微的 wei 不进入统计。
- */
-export function refundPriceMicroOfRow(row) {
-  if (priceCurrencyOfRow(row) === 'BTY') {
-    return BigInt(row.refunded_amount_wei || '0') / BTY_WEI_PER_MICRO;
-  }
-  return refundUsdtMicroOfRow(row);
 }
 
 /**

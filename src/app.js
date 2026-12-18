@@ -40,6 +40,8 @@ import shopsRouter from './routes/shops.js';
 import claimsRouter from './routes/claims.js';
 import blocksRouter from './routes/blocks.js';
 import favoritesRouter from './routes/favorites.js';
+// 节点激励协议 v1（公开/用户面 + 必备管理面；参考实现在 src/incentives/）
+import { incentivesAdminRouter, incentivesRouter, incentiveReconcileStatus } from './incentives/index.js';
 
 /**
  * `/healthz` 的**审计链**读数：最近 `AUDIT_CHAIN_WINDOW` 行的哈希链还接得上吗？
@@ -499,6 +501,8 @@ export function createApp() {
       // 静默失败会一直留着个人信息。
       reconcile: chainReconcileStatus(),
       piiRetention: piiRetentionStatus(),
+      // 激励计佣对账：条目只由这一轮任务写；这里展示最近运行/错误/处理量
+      incentives: incentiveReconcileStatus(),
       /*
         托管合约地址锚点（源码评审 2026-09）：启动时"这次用的地址与上次记录的是否一致、
         本地还有多少在途链上单"——不一致且还有在途单时进程根本不会起来（见 chainAnchor.js）。
@@ -592,6 +596,9 @@ export function createApp() {
   app.use('/api/orders', returnsRouter); // 退货单（P0-4）：与 orders 同前缀，无路径冲突
   app.use('/api/orders', evidenceFilesRouter); // 证据附件（P0-2）
   app.use('/api/rates', ratesRouter);
+  // 节点激励协议 v1：管理面先挂（/api/incentives/admin 不会被用户面路由截走）
+  app.use('/api/incentives/admin', incentivesAdminRouter);
+  app.use('/api/incentives', incentivesRouter);
   app.use('/api/arbitration', arbitrationRouter);
   // NFT 提货声明（持有人提交、店主处理、节点管理员生成链上争议参数）
   app.use('/api/claims', claimsRouter);

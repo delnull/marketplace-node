@@ -564,6 +564,14 @@ const config = {
    * 但收紧仍是更好的默认），同时给出**显式**的放开开关，并让启动日志把当前口径喊出来。
    */
   corsAllowAll: process.env.MK_CORS_ALLOW_ALL === '1',
+
+  /**
+   * 激励参考实现的计佣对账间隔（毫秒）。条目只由这一轮任务写；间隔越短，
+   * 成熟订单的返佣出现得越快，但每轮都会扫一遍各计划版本的水位窗口。
+   */
+  incentive: {
+    get reconcileIntervalMs() { return intEnv('MK_INCENTIVE_RECONCILE_MS', 60_000); },
+  },
 };
 
 export default config;

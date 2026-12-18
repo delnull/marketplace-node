@@ -155,6 +155,10 @@ import { ok, fail, wrap, bearerToken, makeAuthMiddleware, simpleRateLimit, addre
 // 金额展示口径的唯一实现（priceOf / goodsPriceMicroOf）——不要再手写 (micro/1e6).toFixed(2)
 import { goodsPriceMicroOf, priceOf, priceUnitOf } from '../money.js';
 import { priceCurrencyOfRow, refundPriceMicroOfRow } from '../stats.js';
+// 买家退款 / 店主净得的唯一实现（激励计佣与订单 DTO 同源，见 src/orderMoney.js）
+import { buyerRefundWeiOf, sellerNetWeiOf } from '../orderMoney.js';
+// 激励归因：草稿创建同一事务内快照（无绑定不写行；改绑不追溯已创建订单）
+import { snapshotAttribution } from '../incentives/store.js';
 import { submitReview, replyReview, findReviewByOrder, findReviewsByOrderIds, reviewToPublic, parseReviewImages, reviewableAt, followupReview, REVIEWABLE_STATUS, reviewWriteRefusal } from '../reviews.js';
 // 评价图上传：复用商品媒体的字节判定/落盘内核，但只收图片、上限更低
 import { storeMediaStream, MediaUploadError, REVIEW_IMAGE_MIMES } from '../productMedia.js';
@@ -583,37 +587,10 @@ async function orderToPublic(o, opts = {}) {
       ERC20 单的保证金赔付是 BTY、不进 refundedAmountWei，买家退款 = 累计受偿 − claim。
     */
     stakePaidWei: o.stake_paid_wei ?? null,
-    buyerRefundedWei: (() => {
-      const total = readRefundedWei(o.refunded_amount_wei);
-      const claim = readRefundedWei(o.claim_paid_wei);
-      const stake = readRefundedWei(o.stake_paid_wei);
-      if (total === null || claim === null || stake === null) return null;
-      const native = !o.payment_token || /^0x0{40}$/i.test(String(o.payment_token));
-      return native
-        ? total >= stake
-          ? (total - stake).toString()
-          : null
-        : total >= claim
-          ? (total - claim).toString()
-          : null;
-    })(),
-    /** 店主净额 = 毛额 − 买家退款（保证金赔付不扣托管额）；旧行没有 stake 镜像时退回旧公式估值 */
-    sellerNetWei: (() => {
-      const total = readRefundedWei(o.refunded_amount_wei);
-      const claim = readRefundedWei(o.claim_paid_wei);
-      const stake = readRefundedWei(o.stake_paid_wei);
-      const amount = readRefundedWei(o.amount_wei);
-      if (total === null || claim === null || stake === null || amount === null) return null;
-      const native = !o.payment_token || /^0x0{40}$/i.test(String(o.payment_token));
-      const buyer = native
-        ? total >= stake
-          ? total - stake
-          : null
-        : total >= claim
-          ? total - claim
-          : null;
-      return buyer !== null && amount >= buyer ? (amount - buyer).toString() : null;
-    })(),
+    /** 买家退款 = 累计受偿 − 保证金/提货赔付（唯一实现：src/orderMoney.js） */
+    buyerRefundedWei: buyerRefundWeiOf(o),
+    /** 店主净额 = 毛额 − 买家退款（保证金赔付不扣托管额）；缺 stake/claim 镜像列时返回 null（不猜旧公式） */
+    sellerNetWei: sellerNetWeiOf(o),
     /*
       买家**已授权**的部分退款额（链上 acceptedPartialRefund(orderId) 的镜像；
       '0' = 确证未授权，null = 读不到——视图 LEFT JOIN 拿不到镜像行，或列为 NULL）。
@@ -1677,6 +1654,18 @@ router.post('/', requireAuth, draftLimiter, wrap(async (req, res) => {
       必须与订单行同一事务；缺了它，代客草稿会去减买家的额度（买家被凭空扣一次）。
     */
     if (quotaSeller) await db.run('INSERT INTO proxy_drafts (order_id) VALUES (?)', orderId);
+    /*
+      激励归因快照：**与插单同一事务**。这一步回答"这一单算谁的邀请"，之后任何
+      改绑/冻结都不会改变已创建订单的归因；计佣任务只读这张快照。
+      无绑定 = 不写行（不是写一条空归因）。
+    */
+    await snapshotAttribution({
+      orderId,
+      buyer: target,
+      seller: shop.seller,
+      shopCode: shop.code,
+      isProxy: !!quotaSeller,
+    });
     await db.run(`INSERT INTO order_shipping
         (order_id, name, phone, address, note, invoice_title, invoice_tax_no)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,

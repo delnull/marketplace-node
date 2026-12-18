@@ -27,6 +27,8 @@
 import { Router } from 'express';
 import config from '../config.js';
 import { ok, fail, wrap, makeAuthMiddleware, simpleRateLimit, optionalShop, listedShopScope } from '../http.js';
+// 激励摘要（公开资料的一部分：节点页/目录据此显示入口；具体计划由 /api/incentives 提供）
+import { incentiveSummary } from '../incentives/store.js';
 import {
   verifySession,
   roleOf,
@@ -254,6 +256,7 @@ router.get('/', optionalShop, wrap(async (req, res) => {
   */
   const shop = req.shop;
   const listed = await listListedShopRows();
+  const incentives = await incentiveSummary();
   ok(res, {
     /* 节点 operator：链上 Registry 登记的主体，也是 Escrow/Staking 的 owner；唯一的字段名。 */
     host: owner || null,
@@ -272,6 +275,8 @@ router.get('/', optionalShop, wrap(async (req, res) => {
     timeoutBlocks: config.escrow.timeoutBlocks,
     shops: listed.map((r) => shopDto(r, owner, { publicView: true })),
     ...(shop ? { shop: shopDto(shop, owner, { publicView: true }) } : {}),
+    /** 激励计划摘要：planCount=0 表示本节点没有计划；schema 供前端判协议版本 */
+    incentives,
     version: config.version,
   });
 }));

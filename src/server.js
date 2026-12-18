@@ -11,6 +11,8 @@ import { startChainReconcile } from './chainReconcile.js';
 import { startOrderSweeper } from './orderSweeper.js';
 import { startClaimReconciler } from './claimReconcile.js';
 import { startPiiRetentionSweep } from './piiErase.js';
+// 激励参考实现：设置单例行初始化 + 计佣对账后台任务（条目只由该任务写）
+import { initIncentives, startIncentiveReconcile } from './incentives/index.js';
 import { sweepOrphanUploads } from './mediaSweep.js';
 // 优雅关闭的库那一侧（关池）：唯一实现在 db.js，理由见那里的说明
 import { closeDb } from './db.js';
@@ -74,6 +76,9 @@ try {
   之前是空串。所以这里先读一次，让第一批请求（以及启动日志）拿到真实身份。
 */
 await nodeRow();
+
+await initIncentives();
+startIncentiveReconcile();
 
 /*
   结构门禁在 `db.js` 的 `initDb` 里跑（结构指纹：把 `SCHEMA_DDL` + `TRIGGER_DDL` 在一座临时库里

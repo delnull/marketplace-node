@@ -147,6 +147,11 @@ test('表与视图清单被钉住：少建一张或多建一张都要当场现�
     'orders', 'payment_tokens', 'pii_pending_media', 'product_codes', 'product_nft_tokens', 'product_skus', 'products', 'proxy_drafts',
     'reviews', 'seller_proxy_draft_quota', 'seller_proxy_product_quota', 'shop_applications',
     'shop_operators', 'shop_webhook', 'shops', 'v_orders',
+    /* 激励（节点内部参考实现；12 张新表，见 src/db.js 与 src/incentives/） */
+    'incentive_plans', 'incentive_plan_versions', 'incentive_budget', 'incentive_settings',
+    'incentive_invite_codes', 'incentive_bindings', 'incentive_binding_history',
+    'incentive_order_attribution', 'incentive_entries', 'incentive_payouts',
+    'incentive_payout_items', 'incentive_version_scan',
   ].sort();
   assert.deepEqual(names, expected, 'DDL 里的表/视图清单与预期不一致——多一张少一张都会让某条链路静默失效');
 });

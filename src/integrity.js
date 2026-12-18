@@ -42,9 +42,11 @@ import { verifyAuditChain } from './auditChain.js';
  *            counts: {codeDeliveredNotUsed:number, codeDeliveredWithoutPool:number, codeUsedWithoutDelivery:number,
  *                     nftDeliveredNotUsed:number, nftUsedWithoutDelivery:number, auditChainBroken:number,
  *                     reservedCodesDrift:number, reservedTokensDrift:number, committedDrift:number,
- *                     holdQtyMismatch:number, holdWithoutSku:number, counterNotComparable:number},
+ *                     holdQtyMismatch:number, holdWithoutSku:number, counterNotComparable:number,
+ *                     incentiveBudgetDrift:number, incentivePayoutDrift:number, incentiveEntryStateDrift:number},
  *            checked: {deliveryItems:number, codesUsed:number, nftUsed:number, auditEntries:number, auditUnhashed:number,
- *                      productCounters:number, skuCounters:number, ordersWithHold:number},
+ *                      productCounters:number, skuCounters:number, ordersWithHold:number,
+ *                      incentivePlans:number, incentiveEntries:number, incentivePayouts:number},
  *            auditChain: Awaited<ReturnType<typeof verifyAuditChain>>}}
  */
 export async function findIntegrityIssues(db = getDb()) {
@@ -185,6 +187,11 @@ export async function findIntegrityIssues(db = getDb()) {
     issues.push({ kind: b.kind, auditId: b.id, detail: b.detail });
   }
 
+  // ⑦ 激励账本（参考实现）：预算 used 必须等于未作废条目合计；结算单金额必须等于条目合计。
+  //    这两条只增不改，漂移说明有直连 SQL 或绕过内核的写路径——正是体检该抓的。
+  const incentive = await checkIncentiveLedger(db);
+  issues.push(...incentive.issues);
+
   return {
     issues,
     /* 无法判定（不是不一致）：见 ① 的说明。调用方**不得**把它计入失败/退出码。 */
@@ -203,6 +210,9 @@ export async function findIntegrityIssues(db = getDb()) {
       holdQtyMismatch: countOf('hold-qty-mismatch'),
       holdWithoutSku: countOf('hold-without-sku'),
       counterNotComparable: countOf('counter-not-comparable'),
+      incentiveBudgetDrift: countOf('incentive-budget-drift'),
+      incentivePayoutDrift: countOf('incentive-payout-drift'),
+      incentiveEntryStateDrift: countOf('incentive-entry-state-drift'),
     },
     checked: {
       deliveryItems: (await db.get('SELECT COUNT(*) AS c FROM order_delivery_items')).c,
@@ -213,9 +223,111 @@ export async function findIntegrityIssues(db = getDb()) {
       productCounters: counter.checked.productCounters,
       skuCounters: counter.checked.skuCounters,
       ordersWithHold: counter.checked.ordersWithHold,
+      incentivePlans: incentive.checked.plans,
+      incentiveEntries: incentive.checked.entries,
+      incentivePayouts: incentive.checked.payouts,
     },
     auditChain,
   };
+}
+
+/**
+ * 激励账本对拍（只读）：
+ *  · 预算 used_micro == Σ 未作废条目 amount_micro（作废会同时回退预算，见 store.voidUnclaimedEntries）；
+ *  · 结算单 amount_micro == Σ 其 items 的条目金额，且请求/已付单必须至少有一条 item；
+ *  · 已作废条目不得出现在结算单里。
+ * 返回 `{issues, checked}`；读不到的表不存在时按 0 项处理（本仓 greenfield：表一定在）。
+ */
+async function checkIncentiveLedger(db) {
+  const issues = [];
+  const checked = { plans: 0, entries: 0, payouts: 0 };
+  const budgets = await db.all(
+    `SELECT b.plan_id AS planId, b.used_micro AS usedMicro,
+            COALESCE(SUM(CASE WHEN e.voided_at IS NULL THEN e.amount_micro ELSE 0 END), 0) AS entriesMicro
+       FROM incentive_budget b
+  LEFT JOIN incentive_entries e ON e.plan_id = b.plan_id
+   GROUP BY b.plan_id, b.used_micro`
+  );
+  const plans = await db.all(
+    `SELECT p.id, b.plan_id AS budgetPlanId
+       FROM incentive_plans p
+  LEFT JOIN incentive_budget b ON b.plan_id = p.id`
+  );
+  checked.plans = plans.length;
+  for (const p of plans) {
+    if (!p.budgetPlanId) {
+      issues.push({
+        kind: 'incentive-budget-missing',
+        planId: String(p.id),
+        detail: `计划 ${p.id} 没有预算行（计佣会因条件扣减失败而中止）`,
+      });
+    }
+  }
+  for (const b of budgets) {
+    if (BigInt(String(b.usedMicro)) !== BigInt(String(b.entriesMicro))) {
+      issues.push({
+        kind: 'incentive-budget-drift',
+        planId: String(b.planId),
+        detail: `计划 ${b.planId} 的预算已用 ${b.usedMicro} 与未作废条目合计 ${b.entriesMicro} 不一致（可能绕过了计佣/作废内核）`,
+      });
+    }
+  }
+  const entryCount = await db.get('SELECT COUNT(*) AS c FROM incentive_entries');
+  checked.entries = Number(entryCount?.c || 0);
+  const badEntries = await db.all(
+    `SELECT e.id, e.plan_id, e.kind, e.currency, p.kind AS planKind, p.currency AS planCurrency, v.version AS versionNo
+       FROM incentive_entries e
+       JOIN incentive_plans p ON p.id = e.plan_id
+  LEFT JOIN incentive_plan_versions v ON v.plan_id = e.plan_id AND v.version = e.plan_version
+      WHERE e.currency <> p.currency
+         OR (p.kind = 'invite_rebate' AND e.kind <> 'order_rebate')
+         OR (p.kind <> 'invite_rebate' AND e.kind <> p.kind)
+         OR v.version IS NULL`
+  );
+  for (const e of badEntries) {
+    issues.push({
+      kind: 'incentive-entry-mismatch',
+      entryId: String(e.id),
+      planId: String(e.plan_id),
+      detail: `条目 #${e.id} 的币种/类型/版本与计划 ${e.plan_id} 不一致（条目 ${e.currency}/${e.kind}/v${e.versionNo ?? '?'}）`,
+    });
+  }
+  const payouts = await db.all(
+    `SELECT p.id, p.amount_micro AS amountMicro, p.status,
+            COUNT(e.id) AS itemCount,
+            COALESCE(SUM(e.amount_micro), 0) AS itemMicro,
+            COALESCE(SUM(CASE WHEN e.voided_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS voidedCount
+       FROM incentive_payouts p
+  LEFT JOIN incentive_payout_items i ON i.payout_id = p.id
+  LEFT JOIN incentive_entries e ON e.id = i.entry_id
+   GROUP BY p.id, p.amount_micro, p.status`
+  );
+  checked.payouts = payouts.length;
+  for (const p of payouts) {
+    if (String(p.status) === 'cancelled' && Number(p.itemCount) > 0) {
+      issues.push({
+        kind: 'incentive-cancel-items',
+        payoutId: String(p.id),
+        detail: `已取消结算单 #${p.id} 仍挂着 ${p.itemCount} 条条目（取消应释放条目）`,
+      });
+    }
+    const paidShape = String(p.status) === 'requested' || String(p.status) === 'paid';
+    if (paidShape && (Number(p.itemCount) === 0 || BigInt(String(p.amountMicro)) !== BigInt(String(p.itemMicro)))) {
+      issues.push({
+        kind: 'incentive-payout-drift',
+        payoutId: String(p.id),
+        detail: `结算单 #${p.id} 金额 ${p.amountMicro} 与其条目合计 ${p.itemMicro}（${p.itemCount} 条）不一致`,
+      });
+    }
+    if (Number(p.voidedCount) > 0) {
+      issues.push({
+        kind: 'incentive-entry-state-drift',
+        payoutId: String(p.id),
+        detail: `结算单 #${p.id} 含已作废条目 ${p.voidedCount} 条（作废应同时禁止其进入结算单）`,
+      });
+    }
+  }
+  return { issues, checked };
 }
 
 /** 在途四态：池占位覆盖的订单状态集（与 db.js 的 TRIGGER_DDL ④/⑧ 是同一个集合） */

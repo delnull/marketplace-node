@@ -2506,6 +2506,219 @@ CREATE TABLE IF NOT EXISTS product_nft_tokens (
   LEFT JOIN order_shipping s ON s.order_id = o.id
   LEFT JOIN order_chain    c ON c.order_id = o.id;
 
+  /* ════════════════════════════════════════════════════════════════════════
+    激励（节点内部参考实现；协议与展示层见 src/incentives/）
+
+    这些表只属于本节点：计划怎么配、邀请码怎么发、绑定怎么改、钱怎么结算，
+    全部由节点自己决定；协议只要求把结果按约定形状暴露给前端。
+
+    · 金额一律 DECIMAL(38,0) 微单位，读写走字符串 / BigInt，不用浮点；
+    · 邀请码一人一个、永不过期；active_slot 生成列保证「每人最多一个活跃码」；
+    · 唯一条目键用生成列表达，防重不靠应用层判断；
+    · 结算单 tx_hash 唯一：一笔链上转账不能核销两张单。
+    ════════════════════════════════════════════════════════════════════════ */
+  CREATE TABLE IF NOT EXISTS incentive_plans (
+    id            CHAR(12) NOT NULL,
+    kind          ENUM('invite_rebate','invite_bonus','welcome_bonus','order_cashback') NOT NULL,
+    currency      ENUM('USDT','BTY') NOT NULL,
+    payout_token  CHAR(42) NULL,
+    token_symbol  VARCHAR(20) NULL,
+    token_decimals TINYINT UNSIGNED NULL,
+    created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    CONSTRAINT ck_incentive_plans_payout_token_lower CHECK (payout_token = LOWER(payout_token)),
+    CONSTRAINT ck_plan_token_shape CHECK (
+      (currency = 'BTY' AND payout_token IS NULL AND token_symbol IS NULL AND token_decimals IS NULL)
+      OR (currency = 'USDT' AND payout_token IS NOT NULL AND payout_token = LOWER(payout_token)
+          AND token_symbol IS NOT NULL AND token_decimals = 6)
+    )
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_plan_versions (
+    plan_id        CHAR(12) NOT NULL,
+    version        INT UNSIGNED NOT NULL,
+    effective_from DATETIME(3) NOT NULL,
+    status         ENUM('active','paused','ended') NOT NULL,
+    config         JSON NOT NULL,
+    created_by     CHAR(42) NOT NULL,
+    created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (plan_id, version),
+    KEY idx_ipv_effective (plan_id, effective_from),
+    CONSTRAINT fk_ipv_plan FOREIGN KEY (plan_id) REFERENCES incentive_plans (id) ON DELETE CASCADE,
+    CONSTRAINT ck_incentive_plan_versions_created_by_lower CHECK (created_by = LOWER(created_by))
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_budget (
+    plan_id    CHAR(12) NOT NULL,
+    total_micro DECIMAL(38,0) NOT NULL,
+    used_micro  DECIMAL(38,0) NOT NULL DEFAULT 0,
+    PRIMARY KEY (plan_id),
+    CONSTRAINT fk_budget_plan FOREIGN KEY (plan_id) REFERENCES incentive_plans (id) ON DELETE CASCADE,
+    CONSTRAINT ck_budget_nonneg CHECK (total_micro >= 0 AND used_micro >= 0),
+    CONSTRAINT ck_budget_used_le_total CHECK (used_micro <= total_micro)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_settings (
+    id                TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    allow_rebind      TINYINT(1) NOT NULL DEFAULT 1,
+    allow_self_rebind TINYINT(1) NOT NULL DEFAULT 0,
+    updated_at        DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    CONSTRAINT ck_settings_singleton CHECK (id = 1)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_invite_codes (
+    code           CHAR(12) NOT NULL,
+    inviter        CHAR(42) NOT NULL,
+    state          ENUM('active','revoked') NOT NULL DEFAULT 'active',
+    created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    revoked_at     DATETIME(3) NULL,
+    revoked_reason VARCHAR(200) NULL,
+    active_slot    VARCHAR(42) GENERATED ALWAYS AS (IF(state = 'active', inviter, NULL)) STORED,
+    PRIMARY KEY (code),
+    UNIQUE KEY uq_invite_active (active_slot),
+    KEY idx_invite_inviter (inviter, created_at),
+    KEY idx_codes_created (created_at, code),
+    CONSTRAINT ck_incentive_invite_codes_inviter_lower CHECK (inviter = LOWER(inviter))
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_bindings (
+    invitee       CHAR(42) NOT NULL,
+    inviter       CHAR(42) NOT NULL,
+    code          CHAR(12) NULL,
+    bound_at      DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    state         ENUM('active','frozen') NOT NULL DEFAULT 'active',
+    frozen_at     DATETIME(3) NULL,
+    frozen_reason VARCHAR(200) NULL,
+    rebind_reason VARCHAR(200) NULL,
+    PRIMARY KEY (invitee),
+    KEY idx_binding_inviter (inviter, bound_at),
+    CONSTRAINT ck_incentive_bindings_invitee_lower CHECK (invitee = LOWER(invitee)),
+    CONSTRAINT ck_incentive_bindings_inviter_lower CHECK (inviter = LOWER(inviter)),
+    CONSTRAINT ck_binding_not_self CHECK (invitee <> inviter)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_binding_history (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    invitee     CHAR(42) NOT NULL,
+    old_inviter CHAR(42) NULL,
+    new_inviter CHAR(42) NOT NULL,
+    source      ENUM('accept','self_rebind','admin_rebind') NOT NULL,
+    code        CHAR(12) NULL,
+    reason      VARCHAR(200) NULL,
+    actor       CHAR(42) NULL,
+    created_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    KEY idx_ibh_invitee (invitee, created_at),
+    CONSTRAINT ck_incentive_binding_history_invitee_lower CHECK (invitee = LOWER(invitee)),
+    CONSTRAINT ck_incentive_binding_history_new_inviter_lower CHECK (new_inviter = LOWER(new_inviter)),
+    CONSTRAINT ck_incentive_binding_history_old_inviter_lower CHECK (old_inviter = LOWER(old_inviter)),
+    CONSTRAINT ck_incentive_binding_history_actor_lower CHECK (actor = LOWER(actor)),
+    CONSTRAINT ck_ibh_changed CHECK (old_inviter IS NULL OR old_inviter <> new_inviter)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_order_attribution (
+    order_id      BIGINT UNSIGNED NOT NULL,
+    inviter       CHAR(42) NOT NULL,
+    state         ENUM('active','excluded') NOT NULL,
+    reason        ENUM('proxy','self_trade','inviter_is_seller','inviter_is_shop_staff') NULL,
+    snapshotted_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (order_id),
+    KEY idx_attr_inviter (inviter, snapshotted_at),
+    CONSTRAINT fk_attr_order FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE,
+    CONSTRAINT ck_incentive_order_attribution_inviter_lower CHECK (inviter = LOWER(inviter)),
+    CONSTRAINT ck_attr_reason CHECK ((state = 'active' AND reason IS NULL) OR (state = 'excluded' AND reason IS NOT NULL))
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_entries (
+    id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    plan_id       CHAR(12) NOT NULL,
+    plan_version  INT UNSIGNED NOT NULL,
+    order_id      BIGINT UNSIGNED NOT NULL,
+    invitee       CHAR(42) NOT NULL,
+    beneficiary   CHAR(42) NOT NULL,
+    kind          ENUM('order_rebate','invite_bonus','welcome_bonus','order_cashback') NOT NULL,
+    base_micro    DECIMAL(38,0) NOT NULL,
+    rate_bps      INT NULL,
+    amount_micro  DECIMAL(38,0) NOT NULL,
+    currency      ENUM('USDT','BTY') NOT NULL,
+    available_at  DATETIME(3) NOT NULL,
+    created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    voided_at     DATETIME(3) NULL,
+    void_reason   VARCHAR(200) NULL,
+    rebate_slot   VARCHAR(64) GENERATED ALWAYS AS (
+      IF(kind IN ('order_rebate','order_cashback'), CONCAT(plan_id, ':', order_id), NULL)
+    ) VIRTUAL,
+    bonus_slot    VARCHAR(64) GENERATED ALWAYS AS (
+      IF(kind IN ('invite_bonus','welcome_bonus'), CONCAT(plan_id, ':', invitee), NULL)
+    ) VIRTUAL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_entry_rebate (rebate_slot),
+    UNIQUE KEY uq_entry_bonus (bonus_slot),
+    KEY idx_entry_beneficiary (beneficiary, currency, available_at),
+    KEY idx_entry_plan (plan_id, order_id),
+    KEY idx_entry_invitee (invitee, voided_at),
+    KEY idx_entry_plan_beneficiary (plan_id, beneficiary),
+    KEY idx_entry_plan_invitee_kind (plan_id, invitee, kind),
+    CONSTRAINT fk_entry_plan FOREIGN KEY (plan_id) REFERENCES incentive_plans (id) ON DELETE CASCADE,
+    CONSTRAINT fk_entry_order FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE,
+    CONSTRAINT ck_entry_amount CHECK (amount_micro > 0),
+    CONSTRAINT ck_entry_base CHECK (base_micro >= 0),
+    CONSTRAINT ck_incentive_entries_invitee_lower CHECK (invitee = LOWER(invitee)),
+    CONSTRAINT ck_incentive_entries_beneficiary_lower CHECK (beneficiary = LOWER(beneficiary)),
+    CONSTRAINT ck_entry_void CHECK ((voided_at IS NULL AND void_reason IS NULL) OR (voided_at IS NOT NULL AND void_reason IS NOT NULL))
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_payouts (
+    id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    plan_id       CHAR(12) NOT NULL,
+    beneficiary   CHAR(42) NOT NULL,
+    currency      ENUM('USDT','BTY') NOT NULL,
+    amount_micro  DECIMAL(38,0) NOT NULL,
+    status        ENUM('requested','paid','cancelled') NOT NULL DEFAULT 'requested',
+    requested_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    paid_at       DATETIME(3) NULL,
+    tx_hash       CHAR(66) NULL,
+    confirmed_by  CHAR(42) NULL,
+    cancel_reason VARCHAR(200) NULL,
+    open_slot     VARCHAR(64) GENERATED ALWAYS AS (
+      IF(status = 'requested', CONCAT(plan_id, ':', beneficiary), NULL)
+    ) VIRTUAL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_payout_tx (tx_hash),
+    UNIQUE KEY uq_payout_open (open_slot),
+    KEY idx_payout_status (status, requested_at),
+    KEY idx_payout_beneficiary (beneficiary, requested_at),
+    KEY idx_payout_plan (plan_id, requested_at),
+    CONSTRAINT fk_payout_plan FOREIGN KEY (plan_id) REFERENCES incentive_plans (id) ON DELETE CASCADE,
+    CONSTRAINT ck_payout_amount CHECK (amount_micro > 0),
+    CONSTRAINT ck_incentive_payouts_beneficiary_lower CHECK (beneficiary = LOWER(beneficiary)),
+    CONSTRAINT ck_incentive_payouts_confirmed_by_lower CHECK (confirmed_by = LOWER(confirmed_by)),
+    CONSTRAINT ck_payout_paid_shape CHECK (
+      (status = 'paid' AND tx_hash IS NOT NULL AND paid_at IS NOT NULL)
+      OR (status <> 'paid')
+    )
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_payout_items (
+    payout_id BIGINT UNSIGNED NOT NULL,
+    entry_id  BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (payout_id, entry_id),
+    UNIQUE KEY uq_payout_item_entry (entry_id),
+    CONSTRAINT fk_item_payout FOREIGN KEY (payout_id) REFERENCES incentive_payouts (id) ON DELETE CASCADE,
+    CONSTRAINT fk_item_entry FOREIGN KEY (entry_id) REFERENCES incentive_entries (id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
+  CREATE TABLE IF NOT EXISTS incentive_version_scan (
+    plan_id     CHAR(12) NOT NULL,
+    version     INT UNSIGNED NOT NULL,
+    scanned_to  DATETIME(3) NULL,
+    last_run_at DATETIME(3) NULL,
+    PRIMARY KEY (plan_id, version),
+    CONSTRAINT fk_scan_plan FOREIGN KEY (plan_id) REFERENCES incentive_plans (id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs;
+
 `;
 
 /**

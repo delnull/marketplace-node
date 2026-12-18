@@ -123,6 +123,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/delnull/marketplace-node/mai
 - 本机健康检查：`curl http://127.0.0.1:8090/healthz`
 - 链上登记：打开 https://fedmall.bityuan.com →「节点登记」，用节点主钱包完成 `registerNode`
 - 开店：登记节点后，店主在前端「申请开店」提交申请；节点主/员工在节点面板审批通过后，**本节点**直接建店并分配编号（店铺/商品/订单全在节点链下，没有链上开店交易）
+- 激励：节点自带 v1 激励协议与必备管理面；节点主在节点面板「激励」tab 建计划/预算，用户从
+  `/nodes/<nodeCode>/incentives` 参与、通过 `/invite/<nodeCode>?c=<code>` 接受邀请。邀请码一人一个且不过期；
+  USDT 计划需要先在「支付资产」配置 6 位小数出金 ERC20。
 
 节点容器里的 `127.0.0.1` 指容器自己。使用外部 MySQL 时，地址必须是容器能访问到的主机/IP；本机已有 MySQL 默认填 `host.docker.internal`，需要 MySQL 监听容器可达地址，不能只绑定 `127.0.0.1`。
 

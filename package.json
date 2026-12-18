@@ -1,6 +1,6 @@
 {
   "name": "marketplace-node",
-  "version": "1.8.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "BitYuan 联邦商城节点：任何人可部署的店铺 API 服务（Express + MySQL 8）",
@@ -13,6 +13,7 @@
     "test": "node scripts/test-all.mjs",
     "sync:user-text": "node scripts/sync-user-text.mjs",
     "check:integrity": "node --env-file-if-exists=.env scripts/check-integrity.js",
+    "check:incentive-protocol": "node scripts/check-incentive-protocol.mjs",
     "migrate:default-spec": "node --env-file-if-exists=.env scripts/migrate-default-spec.mjs",
     "auto-confirm": "node --env-file-if-exists=.env scripts/auto-confirm.mjs",
     "release:check": "node ../scripts/dev/release-gate.mjs",

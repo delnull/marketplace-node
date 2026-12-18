@@ -138,3 +138,6 @@ bash deploy.sh --escrow 0x... --staking 0x... --start-block 12345678
 ## 7. 留档
 
 至少保存：operator、四个合约地址、部署交易哈希、`startBlock`、`escrowCodeHash`、委员会名单与阈值、部署时的 `git rev-parse HEAD`。部署私钥只在部署机上临时使用，不写进节点 `.env`，也不提交到仓库。
+
+激励协议 v1 **不新增链上合约**：计划、邀请、奖励与结算都在节点链下账本里；结算由 operator 钱包手动
+转账、节点只读链上核验。不要为了激励功能另部署合约或升级 Escrow/Staking。
